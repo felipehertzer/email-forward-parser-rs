@@ -8,7 +8,7 @@ repository = "https://github.com/felipehertzer/email-forward-parser-rs"
 readme = "README.md"
 keywords = ["email", "forward", "eml", "mime", "parser"]
 categories = ["email", "parser-implementations"]
-exclude = ["/tools"]
+exclude = ["/.githooks", "/.gitignore", "/tools"]
 
 [dependencies]
 encoding_rs = "0.8.44"

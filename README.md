@@ -1,5 +1,8 @@
 # email-forward-parser-rs
 
+[![crates.io](https://img.shields.io/crates/v/email-forward-parser.svg)](https://crates.io/crates/email-forward-parser)
+[![docs.rs](https://img.shields.io/docsrs/email-forward-parser)](https://docs.rs/email-forward-parser)
+
 `email-forward-parser` finds the original message in a forwarded email: its sender,
 recipients, subject, date and body. It reads plain forwarded bodies or whole `.eml`
 messages, including common MIME encodings and attached `.eml` files.
@@ -21,10 +24,8 @@ gives the same results for the same input (see [Parity with Python](#parity-with
 
 ## Installation
 
-The crate isn't on crates.io yet. Add it from this repository:
-
 ```bash
-cargo add email-forward-parser --git https://github.com/felipehertzer/email-forward-parser-rs
+cargo add email-forward-parser
 ```
 
 The crate is `email-forward-parser`; in code it is `email_forward_parser`. It uses
