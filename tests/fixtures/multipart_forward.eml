@@ -1,0 +1,51 @@
+Content-Type: multipart/mixed; boundary="==mixed=="
+MIME-Version: 1.0
+From: Forwarder <forwarder@example.com>
+Subject: Fwd: Original subject
+
+--==mixed==
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+
+SGkgdGVhbQoKLS0tLS0tLS0tLSBGb3J3YXJkZWQgbWVzc2FnZSAtLS0tLS0tLS0KRnJvbTogSmFu
+ZSBEb2UgPGphbmVAZXhhbXBsZS5jb20+CkRhdGU6IE1vbiwgMSBKYW4gMjAyNCBhdCAxMjowMCBQ
+TQpTdWJqZWN0OiBPcmlnaW5hbCBzdWJqZWN0ClRvOiBCb2IgPGJvYkBleGFtcGxlLmNvbT4KQ2M6
+IENvcHkgPGNvcHlAZXhhbXBsZS5jb20+CgpPcmlnaW5hbCBib2R5Lgo=
+
+--==mixed==
+Content-Type: text/html; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+
+PHA+Zm9yd2FyZGVkIGh0bWw8L3A+
+
+--==mixed==
+Content-Type: multipart/alternative; boundary="==alt=="
+MIME-Version: 1.0
+
+--==alt==
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+
+YWx0ZXJuYXRpdmUgcGxhaW4=
+
+--==alt==
+Content-Type: text/html; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+
+PHA+YWx0ZXJuYXRpdmUgaHRtbDwvcD4=
+
+--==alt==--
+
+--==mixed==
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="note.txt"
+
+YXR0YWNobWVudCB0ZXh0
+
+--==mixed==--

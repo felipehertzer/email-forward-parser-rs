@@ -1,0 +1,17 @@
+From: Forwarder <forwarder@example.com>
+To: parser@example.com
+Subject: Fwd: Original subject
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hi team
+
+---------- Forwarded message ---------
+From: Jane Doe <jane@example.com>
+Date: Mon, 1 Jan 2024 at 12:00 PM
+Subject: Original subject
+To: Bob <bob@example.com>
+Cc: Copy <copy@example.com>
+
+Original body.

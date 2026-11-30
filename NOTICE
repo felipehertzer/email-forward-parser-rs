@@ -1,0 +1,10 @@
+email-forward-parser-rs
+
+A Rust port of email-forward-parser-py
+(https://github.com/felipehertzer/email-forward-parser-py) by Felipe Hertzer.
+
+email-forward-parser-py was originally created by Garrett Marking, with
+modifications by Felipe Hertzer. This port carries its patterns and behaviour
+over to Rust.
+
+This product includes software developed under the Apache License, Version 2.0.

@@ -1,0 +1,188 @@
+#!/bin/sh
+# Style, lint and test checks on the commits being pushed.
+# Turn it on once per clone: git config core.hooksPath .githooks
+
+fix='cargo fmt && cargo clippy --fix --allow-dirty --all-targets'
+
+# Fetch the locked dependencies.
+setup() {
+    cargo fetch --locked || return
+}
+
+checks() {
+    check cargo fmt --check
+    check cargo clippy --locked --all-targets -- -D warnings
+    unless_only '*.md' -- check cargo test --locked
+    # The tables come from CPython 3.15's Unicode data and codecs: written again, they are the same.
+    when src/tables.rs tools/generate_tables.py -- check uv run --no-project --python 3.15 python -I tools/generate_tables.py --check
+}
+
+# --- the same in every repo from here ---
+
+set -u
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+remote=${1:-origin}
+zero=0000000000000000000000000000000000000000
+common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
+checked="$common/pre-push-checked"
+# A commit passes for this version of the hook: changing the checks checks it again.
+version=$(cksum <"$0" | cut -d' ' -f1)
+# One checkout per clone, kept between pushes so its dependencies and tool caches stay installed.
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/pre-push"
+dir="$cache/$(basename "$(dirname "$common")")-$(printf %s "$common" | cksum | cut -d' ' -f1)"
+lock="$dir.lock"
+newline='
+'
+
+# Run one check and carry on, so a push shows every failure at once.
+check() {
+    "$@" || failed=1
+}
+
+# The files the push changes ($changed, one per line), matched against shell patterns given before `--`.
+# A pattern matches the whole path and its * also matches /, so '*.md' is every Markdown file.
+# 0 when a changed file matches one of the patterns.
+changes() {
+    old_ifs=$IFS
+    IFS=$newline
+    set -f
+    for file in $changed; do
+        for pattern; do
+            [ "$pattern" = -- ] && break
+            case $file in
+            $pattern)
+                IFS=$old_ifs
+                set +f
+                return 0
+                ;;
+            esac
+        done
+    done
+    IFS=$old_ifs
+    set +f
+    return 1
+}
+
+# 0 when a changed file matches none of the patterns.
+changes_other_than() {
+    old_ifs=$IFS
+    IFS=$newline
+    set -f
+    for file in $changed; do
+        matched=
+        for pattern; do
+            [ "$pattern" = -- ] && break
+            case $file in
+            $pattern)
+                matched=1
+                break
+                ;;
+            esac
+        done
+        if [ -z "$matched" ]; then
+            IFS=$old_ifs
+            set +f
+            return 0
+        fi
+    done
+    IFS=$old_ifs
+    set +f
+    return 1
+}
+
+# Drop the patterns and the `--`, then run what is left.
+run_after_patterns() {
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+        shift
+    done
+    [ "$#" -gt 0 ] && shift
+    "$@"
+}
+
+# `when uv.lock -- check …` runs the check only when the push changes uv.lock.
+when() {
+    if changes "$@"; then
+        run_after_patterns "$@"
+    fi
+}
+
+# `unless_only '*.md' -- check …` skips the check when the push changes nothing but Markdown.
+unless_only() {
+    if changes_other_than "$@"; then
+        run_after_patterns "$@"
+    fi
+}
+
+# Another push in this clone may be using the checkout: wait for it, or take over a lock its push left behind.
+take_lock() {
+    mkdir -p "$cache"
+    until mkdir "$lock" 2>/dev/null; do
+        owner=$(cat "$lock/pid" 2>/dev/null)
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -rf "$lock"
+            continue
+        fi
+        echo "pre-push: waiting for another push's checks to finish" >&2
+        sleep 5
+    done
+    echo $$ >"$lock/pid"
+}
+trap '[ "$(cat "$lock/pid" 2>/dev/null)" = $$ ] && rm -rf "$lock"' EXIT
+trap 'exit 1' INT TERM
+
+# Check out the commit itself, not the working tree: uncommitted files don't go out.
+checkout() {
+    if [ -f "$dir/.git" ] && git -C "$dir" checkout --quiet --force --detach "$1" 2>/dev/null; then
+        git -C "$dir" clean -fdq
+        return
+    fi
+    # First push, or the folder or its registration went missing: start it again.
+    rm -rf "$dir"
+    git worktree add --quiet --force --detach "$dir" "$1"
+}
+
+# What the remote already has: its old tip when this clone has that commit, otherwise where the commit leaves
+# the remote's default branch. Empty when neither is known, and then every file in the commit counts as changed.
+base_of() {
+    if [ "$2" != $zero ] && git cat-file -e "$2^{commit}" 2>/dev/null; then
+        printf %s "$2"
+    elif head=$(git rev-parse --verify --quiet "refs/remotes/$remote/HEAD^{commit}"); then
+        git merge-base "$head" "$1"
+    fi
+}
+
+status=0
+while read -r _ sha _ remote_sha; do
+    # A deleted ref sends all zeros, which isn't a commit.
+    commit=$(git rev-parse --verify --quiet "$sha^{commit}") || continue
+    # Pushing the same commit to the next remote doesn't check it again.
+    grep -qsx "$commit $version" "$checked" && continue
+
+    [ -d "$lock" ] && [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ] || take_lock
+    short=$(git rev-parse --short "$commit")
+    base=$(base_of "$commit" "$remote_sha")
+    if [ -n "$base" ]; then
+        changed=$(git diff --name-only --no-renames "$base" "$commit")
+    else
+        changed=$(git ls-tree -r --name-only "$commit")
+    fi
+    if ! checkout "$commit"; then
+        echo "pre-push: couldn't check out $short in $dir" >&2
+        status=1
+        continue
+    fi
+    if ! (cd "$dir" && setup) </dev/null >&2; then
+        echo "pre-push: installing the dependencies of $short failed" >&2
+        status=1
+        continue
+    fi
+    if (cd "$dir" && failed=0 && checks && exit $failed) </dev/null; then
+        echo "$commit $version" >>"$checked"
+    else
+        echo >&2
+        echo "pre-push: checks failed on $short. Style fixes itself with: $fix" >&2
+        echo "pre-push: type errors and failing tests need a code change. Commit the fix and push again (git push --no-verify skips the checks)." >&2
+        status=1
+    fi
+done
+exit $status
