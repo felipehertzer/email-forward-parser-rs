@@ -16,4 +16,4 @@ mail-parser = { version = "1.0.3", features = ["full_encoding"] }
 regex = "1.13.2"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
