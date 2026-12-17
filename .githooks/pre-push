@@ -133,7 +133,7 @@ trap 'exit 1' INT TERM
 # Check out the commit itself, not the working tree: uncommitted files don't go out.
 checkout() {
     if [ -f "$dir/.git" ] && git -C "$dir" checkout --quiet --force --detach "$1" 2>/dev/null; then
-        git -C "$dir" clean -fdq
+        git -C "$dir" clean -ffdq
         return
     fi
     # First push, or the folder or its registration went missing: start it again.
