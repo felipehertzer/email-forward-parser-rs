@@ -1,6 +1,6 @@
 [package]
 name = "email-forward-parser"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Find the original message in a forwarded email: its sender, recipients, subject, date and body"
 license = "Apache-2.0"

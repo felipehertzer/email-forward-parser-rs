@@ -125,38 +125,60 @@ impl EmailParserClient {
 ///
 /// Python's feed parser reads headers until a line that is neither a header ("Name:", a
 /// continuation, a "From " line) nor blank; that line starts the body. `mail-parser` reads on
-/// past such a line, so a blank line is put before it and the message parsed again. The first
-/// such block decides the structure after it, so the blocks are fixed one at a time.
+/// past such a line, so a blank line is put before it and the message parsed again. A block
+/// decides the structure inside its part, so the blocks inside wait for the next pass.
 fn parse(email: &str) -> Message<'static> {
     let parser = MessageParser::new();
     let mut message = parser.parse(email).unwrap_or_default().into_owned();
-    while let Some(at) = early_header_end(&message) {
+    loop {
+        let ends = early_header_ends(&message);
+        if ends.is_empty() {
+            return message;
+        }
         let raw = message.raw();
-        let mut fixed = Vec::with_capacity(raw.len() + 1);
-        fixed.extend_from_slice(&raw[..at]);
-        fixed.push(b'\n');
-        fixed.extend_from_slice(&raw[at..]);
+        let mut fixed = Vec::with_capacity(raw.len() + ends.len());
+        let mut copied = 0;
+        for end in ends {
+            fixed.extend_from_slice(&raw[copied..end]);
+            fixed.push(b'\n');
+            copied = end;
+        }
+        fixed.extend_from_slice(&raw[copied..]);
         message = parser.parse_owned(fixed).unwrap_or_default();
     }
-    message
 }
 
-/// The offset of the first line, in document order, that ends a header block of the message
-/// early in Python's parser.
-fn early_header_end(message: &Message<'_>) -> Option<usize> {
+/// The offsets, in order, of the lines that end a header block of the message early in Python's
+/// parser. Only the outermost of the parts inside one another is given.
+fn early_header_ends(message: &Message<'_>) -> Vec<usize> {
     let raw = message.raw();
     let base = raw.as_ptr() as usize;
-    message.parts().find_map(|part| {
-        let headers = part.raw_headers();
-        // Only header blocks of this text: a message inside a transfer-encoded part has its
-        // own buffer.
-        let start = (headers.as_ptr() as usize).checked_sub(base)?;
-        start
-            .checked_add(headers.len())
-            .filter(|&end| end <= raw.len())?;
-        let block = std::str::from_utf8(headers).ok()?;
-        python_header_end(block).map(|offset| start + offset)
-    })
+    // Where a slice stands in this text: a message inside a transfer-encoded part has its own
+    // buffer.
+    let range = |slice: &[u8]| {
+        let start = (slice.as_ptr() as usize).checked_sub(base)?;
+        let end = start.checked_add(slice.len())?;
+        (end <= raw.len()).then_some(start..end)
+    };
+    let mut blocks: Vec<_> = message
+        .parts()
+        .filter_map(|part| {
+            let headers = part.raw_headers();
+            let start = range(headers)?.start;
+            let line = python_header_end(std::str::from_utf8(headers).ok()?)?;
+            Some((start + line, range(part.raw())?.end))
+        })
+        .collect();
+    blocks.sort_unstable();
+    let mut ends = Vec::with_capacity(blocks.len());
+    let mut inside = 0;
+    for (line, end) in blocks {
+        if line >= inside {
+            ends.push(line);
+            inside = end;
+        }
+    }
+    ends
 }
 
 /// Where Python's parser ends a header block early: the offset of the first line that is
@@ -863,6 +885,7 @@ fn boundary(parts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     const PLAIN_FORWARD: &str = include_str!("../tests/fixtures/plain_forward.eml");
     const ATTACHED_MESSAGE: &str = include_str!("../tests/fixtures/attached_message.eml");
@@ -1193,6 +1216,43 @@ om>=0ADate: Mon, 1 Jan 2024 at 12:00 PM=0ASubject: Original subject=0ATo: Bob=
         assert_eq!(
             part_text(&parts[1]),
             "junk line\nContent-Type: text/html\n\n<p>x</p>"
+        );
+    }
+
+    #[test]
+    fn many_early_header_ends_are_found_together() {
+        let part = "--b\njunk line\nContent-Type: text/html\n\n<p>x</p>\n";
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=\"b\"\n\n{}--b--\n",
+            part.repeat(5_000)
+        );
+        let start = Instant::now();
+        let message = parse(&raw);
+
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let root = message.root().root_part();
+        assert_eq!(root.children().count(), 5_000);
+        assert!(
+            root.children()
+                .all(|part| content_type(&part) == "text/plain")
+        );
+    }
+
+    #[test]
+    fn a_part_inside_a_block_that_ends_early_is_its_text() {
+        let raw = "Content-Type: multipart/mixed; boundary=\"a\"\n\n--a\njunk line\n\
+                   Content-Type: multipart/mixed; boundary=\"b\"\n\n--b\nmore junk\nX: y\n\nz\n--b--\n--a--\n";
+        let message = parse(raw);
+        let part = message
+            .root()
+            .root_part()
+            .children()
+            .next()
+            .expect("a part");
+
+        assert_eq!(
+            part_text(&part),
+            "junk line\nContent-Type: multipart/mixed; boundary=\"b\"\n\n--b\nmore junk\nX: y\n\nz\n--b--"
         );
     }
 

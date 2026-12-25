@@ -9,12 +9,11 @@ Runs the Python package in this interpreter and the crate through `examples/pari
 - whole messages through `EmailParserClient`: the `.eml` files under `--emls` folders, and the
   fixtures sent as messages of many shapes (charsets, transfer encodings, multiparts, attached).
 
-The Python package must be 0.2.4 or newer: older ones read an 8-bit body in a `str` through
-raw-unicode-escape, which the crate never did.
+The Python package must be 0.3.0 or newer: older ones read a forwarded thread as its oldest message.
 
 Run it from this repository, with the Python package from PyPI:
 
-    uv run --python 3.15 --with 'email-forward-parser>=0.2.4' python -I tools/compare_with_python.py \\
+    uv run --python 3.15 --with 'email-forward-parser>=0.3.0' python -I tools/compare_with_python.py \\
         --fixtures path/to/email-forward-parser/test/fixtures
 
 It prints each difference and exits 1 when there is one.
@@ -341,8 +340,8 @@ def main() -> None:
     parser.add_argument("--all", action="store_true", help="print every difference")
     args = parser.parse_args()
     installed = version("email-forward-parser")
-    if tuple(int(part) for part in installed.split(".")[:3]) < (0, 2, 4):
-        sys.exit(f"email-forward-parser {installed}: the comparison needs 0.2.4 or newer")
+    if tuple(int(part) for part in installed.split(".")[:3]) < (0, 3):
+        sys.exit(f"email-forward-parser {installed}: the comparison needs 0.3.0 or newer")
 
     cases = inputs(args.fixtures, random.Random(args.seed), args.emls)
     subprocess.run(["cargo", "build", "--quiet", "--release", "--example", "parity"], cwd=ROOT,

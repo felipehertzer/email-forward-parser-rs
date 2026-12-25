@@ -1,7 +1,8 @@
 //! Running a list of patterns over a text, as the Python package's `loop.py` does.
 
+use regex::Captures;
+
 use crate::regexs::Pattern;
-use crate::utils::split_with_regexp;
 
 /// The text with every match of the first pattern that matches removed, or the text as it was.
 pub(crate) fn loop_regexes_replace(regexes: &[Pattern], string: &str) -> String {
@@ -15,64 +16,35 @@ pub(crate) fn loop_regexes_replace(regexes: &[Pattern], string: &str) -> String 
     string.to_owned()
 }
 
-/// The split of the text by a pattern that matches it ([`split_with_regexp`]).
-///
-/// With `highest_position`, the pattern whose first match comes earliest, the first listed on a
-/// tie; otherwise the first pattern that matches. Empty when none does.
-pub(crate) fn loop_regexes_split<'h, 'p>(
+/// The match that starts earliest, the first listed on a tie.
+pub(crate) fn first_match<'h, 'p>(
     regexes: impl IntoIterator<Item = &'p Pattern>,
     string: &'h str,
-    highest_position: bool,
-) -> Vec<&'h str> {
-    let mut best: Vec<&'h str> = Vec::new();
-    for regex in regexes {
-        let current = split_with_regexp(regex, string);
-        if current.len() > 1 {
-            if !highest_position {
-                return current;
-            }
-            // The first piece is the text before the first match.
-            if best.is_empty() || best[0].len() > current[0].len() {
-                best = current;
-            }
-        }
-    }
-    best
-}
-
-/// The match that starts earliest, the first listed on a tie, as its groups (group 0 first, ""
-/// for a group that took no part), with the pattern that found it.
-pub(crate) fn loop_regexes_match<'h, 'p>(
-    regexes: &'p [Pattern],
-    string: &'h str,
-) -> Option<(Vec<&'h str>, &'p Pattern)> {
-    let mut best: Option<(regex::Captures<'h>, &'p Pattern)> = None;
+) -> Option<Captures<'h>> {
+    let mut best: Option<(usize, Captures<'h>)> = None;
     for regex in regexes {
         let Some(captures) = regex.regex.captures(string) else {
             continue;
         };
-        let start = captures
-            .get(0)
-            .expect("group 0 always participates")
-            .start();
-        if best
-            .as_ref()
-            .is_none_or(|(kept, _)| start < kept.get(0).expect("group 0").start())
-        {
-            best = Some((captures, regex));
+        let start = captures.get_match().start();
+        if best.as_ref().is_none_or(|(kept, _)| start < *kept) {
+            best = Some((start, captures));
             if start == 0 {
                 // No later pattern can match earlier, and ties keep the first one.
                 break;
             }
         }
     }
-    best.map(|(captures, regex)| {
-        let groups = captures
-            .iter()
-            .map(|group| group.map_or("", |group| group.as_str()))
-            .collect();
-        (groups, regex)
-    })
+    best.map(|(_, captures)| captures)
+}
+
+/// The groups of the [`first_match`] (group 0 first, "" for a group that took no part).
+pub(crate) fn loop_regexes_match<'h>(regexes: &[Pattern], string: &'h str) -> Option<Vec<&'h str>> {
+    let groups = first_match(regexes, string)?
+        .iter()
+        .map(|group| group.map_or("", |group| group.as_str()))
+        .collect();
+    Some(groups)
 }
 
 #[cfg(test)]
@@ -92,33 +64,23 @@ mod tests {
     fn loop_regexes_match_keeps_earliest_then_first_listed() {
         let first_found = |python: &[&str], text: &str| {
             let regexes = patterns(python);
-            let (groups, regex) = loop_regexes_match(&regexes, text).expect("match");
-            (groups.join("|"), regex.regex.as_str().to_owned())
+            loop_regexes_match(&regexes, text).expect("match").join("|")
         };
         let (later, earlier, tie) = ("c", "b", "bc");
 
-        assert_eq!(
-            first_found(&[earlier, later], "abc"),
-            ("b".into(), "b".into())
-        );
-        assert_eq!(
-            first_found(&[later, earlier], "abc"),
-            ("b".into(), "b".into())
-        );
-        assert_eq!(first_found(&[earlier, tie], "bc"), ("b".into(), "b".into()));
+        assert_eq!(first_found(&[earlier, later], "abc"), "b");
+        assert_eq!(first_found(&[later, earlier], "abc"), "b");
+        assert_eq!(first_found(&[earlier, tie], "bc"), "b");
+        assert_eq!(first_found(&["(x)?b"], "bc"), "b|");
+        assert!(loop_regexes_match(&patterns(&["z"]), "abc").is_none());
     }
 
     #[test]
-    fn replace_and_split_edges() {
+    fn a_text_no_pattern_matches_is_kept() {
         assert_eq!(
             loop_regexes_replace(&patterns(&["missing"]), "keep"),
             "keep"
         );
-        assert_eq!(
-            loop_regexes_split(&patterns(&["a", "b"]), "xxb aa", false),
-            ["xxb ", "a", "a"]
-        );
-        assert!(loop_regexes_split(&patterns(&["z"]), "abc", true).is_empty());
     }
 
     #[test]

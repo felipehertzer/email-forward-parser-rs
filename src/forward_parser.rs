@@ -1,7 +1,9 @@
 //! Find the forwarded message in an email body and read its headers.
 
-use crate::loops::{loop_regexes_match, loop_regexes_replace, loop_regexes_split};
-use crate::regexs::{self, MAILBOX_SEPARATORS, Pattern, py_strip};
+use std::ops::Range;
+
+use crate::loops::{first_match, loop_regexes_match, loop_regexes_replace};
+use crate::regexs::{self, MAILBOX_SEPARATORS, Pattern, is_py_space, py_strip};
 use crate::utils;
 
 /// The name and address of a mailbox.
@@ -25,11 +27,11 @@ impl MailboxResult {
 /// A body split around the forwarded message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseBodyResult {
-    /// The whole body, with its line breaks and spaces normalized.
-    pub body: String,
     /// What the forwarder wrote before the forwarded message.
     pub message: String,
-    /// The forwarded message: its headers and body.
+    /// The line that starts the forwarded message, or "" when its headers do.
+    pub separator: String,
+    /// The forwarded message: its headers and body, with the messages it quotes.
     pub email: String,
 }
 
@@ -55,18 +57,17 @@ pub struct ForwardMetadata {
     pub email: OriginalMetadata,
 }
 
-/// What follows a forwarding prefix ("Fwd:", "TR:", ...) in a subject, or "".
-pub fn parse_subject(subject: &str) -> String {
-    loop_regexes_match(&regexs::SUBJECT, subject)
-        .map(|(groups, _)| py_strip(groups[1]).to_owned())
-        .unwrap_or_default()
+/// What follows a forwarding prefix ("Fwd:", "TR:", ...) in a subject. `None` without a prefix.
+pub fn parse_subject(subject: &str) -> Option<String> {
+    loop_regexes_match(&regexs::SUBJECT, subject).map(|groups| py_strip(groups[1]).to_owned())
 }
 
 /// Split a body around the forwarded message it holds.
 ///
 /// A separator line ("Begin forwarded message:", "---------- Forwarded message ---------", ...)
 /// marks the forwarded message. When the subject said the email is forwarded, a "From:" line
-/// can mark it too. Without either, the result is empty.
+/// can mark it too. Without either, the result is empty. Of a forwarded thread, the message is
+/// the one the forwarder forwarded: the first one, which quotes the others.
 pub fn parse_body(body: &str, forwarded: bool) -> ParseBodyResult {
     let body = regexs::CARRIAGE_RETURN.replace_all(body, "\n");
     let body = regexs::BYTE_ORDER_MARK.replace_all(&body, "");
@@ -74,41 +75,74 @@ pub fn parse_body(body: &str, forwarded: bool) -> ParseBodyResult {
     let body = regexs::NON_BREAKING_SPACE
         .replace_all(&body, " ")
         .into_owned();
-    // [0]: the message before the separator, [1]: the separator, [2..]: what follows.
-    let pieces = loop_regexes_split(regexs::SEPARATOR.iter(), &body, true);
-    if pieces.len() > 2 {
-        let message = py_strip(pieces[0]).to_owned();
-        let email = py_strip(pieces[pieces.len() - 1]).to_owned();
+    if let Some(separator) = message_separator(&body)
+        && separator.end < body.len()
+    {
         return ParseBodyResult {
-            body,
-            message,
-            email,
+            message: py_strip(&body[..separator.start]).to_owned(),
+            separator: py_strip(&body[separator.clone()]).to_owned(),
+            email: py_strip(&body[separator.end..]).to_owned(),
         };
     }
 
-    if forwarded {
-        let pieces = loop_regexes_split(regexs::ORIGINAL_FROM.iter(), &body, true);
-        if pieces.len() > 2 {
-            // [1] is the whole From line and [3] the text after it. The split leaves out an
-            // empty last piece, so a body that ends on the From line has no [3].
-            let email = format!(
-                "{}{}",
-                pieces[1],
-                pieces.get(3).copied().unwrap_or_default()
-            );
-            let message = py_strip(pieces[0]).to_owned();
-            let email = py_strip(&email).to_owned();
-            return ParseBodyResult {
-                body,
-                message,
-                email,
-            };
-        }
+    if forwarded && let Some(from) = first_match(&*regexs::ORIGINAL_FROM, &body) {
+        let start = from.get_match().start();
+        return ParseBodyResult {
+            message: py_strip(&body[..start]).to_owned(),
+            separator: String::new(),
+            email: py_strip(&body[start..]).to_owned(),
+        };
     }
     ParseBodyResult::default()
 }
 
-/// The body of the forwarded message: what follows its headers.
+/// Where the first separator line that starts a message is.
+fn message_separator(text: &str) -> Option<Range<usize>> {
+    regexs::SEPARATOR
+        .iter()
+        .filter_map(|separator| {
+            separator
+                .captures_iter(text)
+                .map(|captures| captures.get_match().range())
+                .find(|line| starts_message(text, line))
+        })
+        // The first listed on a tie.
+        .min_by_key(|line| line.start)
+}
+
+/// Whether the separator at `line` starts a message.
+///
+/// Every one does but Outlook's, a bare line of underscores: signatures and legal notices use
+/// that line too, so it only counts above a message's "From:" line.
+fn starts_message(text: &str, line: &Range<usize>) -> bool {
+    let bare = py_strip(&text[line.clone()])
+        .bytes()
+        .all(|byte| byte == b'_');
+    let next = text[line.end..].trim_start_matches(is_py_space);
+    let next = next.split('\n').next().unwrap_or_default();
+    !bare || first_match(&*regexs::ORIGINAL_FROM, next).is_some()
+}
+
+/// Where the forwarded message ends in `text`, which starts with it: where the first message
+/// it quotes starts, with a separator line or a "From:" line of its own.
+fn message_end(text: &str, separator: &str) -> usize {
+    // A separator that names the sender stands for the message's own "From:" line.
+    let own = usize::from(sender_and_date(separator).is_none());
+    let from = regexs::ORIGINAL_FROM
+        .iter()
+        .flat_map(|from| from.captures_iter(text).take(own + 1))
+        .map(|captures| captures.get_match().start());
+    let mut from: Vec<usize> = from.collect();
+    from.sort_unstable();
+    from.get(own)
+        .copied()
+        .into_iter()
+        .chain(message_separator(text).map(|line| line.start))
+        .min()
+        .unwrap_or(text.len())
+}
+
+/// The body of a message: what follows its headers.
 pub fn parse_original_body(text: &str) -> String {
     let regexes: [&[Pattern]; 4] = [
         &regexs::ORIGINAL_SUBJECT,
@@ -116,141 +150,88 @@ pub fn parse_original_body(text: &str) -> String {
         &regexs::ORIGINAL_TO,
         &regexs::ORIGINAL_REPLY_TO,
     ];
-    for regex in regexes {
-        let pieces = loop_regexes_split(regex, text, true);
-        // [3] is the text after the header line, or, when the header occurs again (more than
-        // four pieces), the gap before that next occurrence. Blank lines alone between two
-        // occurrences are not a body.
-        if pieces.len() > 3
-            && pieces[3].starts_with("\n\n")
-            && (pieces.len() == 4 || !py_strip(pieces[3]).is_empty())
-        {
-            return py_strip(pieces[3]).to_owned();
+    for regexes in regexes {
+        let Some(header) = first_match(regexes, text) else {
+            continue;
+        };
+        let after = &text[header.get_match().end()..];
+        // Blank lines alone between two of these headers are not a body.
+        let repeated = first_match(regexes, after)
+            .is_some_and(|next| py_strip(&after[..next.get_match().start()]).is_empty());
+        if after.starts_with("\n\n") && !repeated {
+            return py_strip(after).to_owned();
         }
     }
-    let subject_patterns = regexs::ORIGINAL_SUBJECT
+    let subject = regexs::ORIGINAL_SUBJECT
         .iter()
-        .chain(regexs::ORIGINAL_SUBJECT_LAX.iter());
-    let pieces = loop_regexes_split(subject_patterns, text, true);
-    if pieces.len() > 3 {
-        return py_strip(pieces[3]).to_owned();
-    }
-    py_strip(text).to_owned()
+        .chain(&*regexs::ORIGINAL_SUBJECT_LAX);
+    let start = first_match(subject, text).map_or(0, |subject| subject.get_match().end());
+    py_strip(&text[start..]).to_owned()
 }
 
-/// Read the forwarded message: `text` is the message, `body` the whole body it came from.
-pub fn parse_original_email(text: &str, body: &str) -> OriginalMetadata {
+/// Read the forwarded message of a [`ParseBodyResult`]: its `email`, and the `separator` that
+/// starts it.
+///
+/// The headers are the message's own. Its body goes on with the messages it quotes.
+pub fn parse_original_email(text: &str, separator: &str) -> OriginalMetadata {
     let text = regexs::BYTE_ORDER_MARK.replace_all(text, "");
     let text = regexs::QUOTE_LINE_BREAK_OPTIONAL.replace_all(&text, "");
     let text = regexs::QUOTE_LINE_BREAK.replace_all(&text, "");
     let text = regexs::QUOTE.replace_all(&text, "");
     let text = regexs::FOUR_SPACES.replace_all(&text, "");
+    let (message, quoted) = text.split_at(message_end(&text, separator));
+    let body = format!("{}\n\n{}", parse_original_body(message), py_strip(quoted));
     OriginalMetadata {
-        body: parse_original_body(&text),
-        from: parse_original_from(&text, body),
-        to: parse_original_to(&text, body),
-        cc: parse_original_cc(&text, body),
-        subject: parse_original_subject(&text),
-        date: parse_original_date(&text, body),
+        body: py_strip(&body).to_owned(),
+        from: parse_original_from(message, separator),
+        to: parse_original_to(message),
+        cc: parse_original_cc(message),
+        subject: parse_original_subject(message),
+        date: parse_original_date(message, separator),
     }
 }
 
-/// The mailboxes of `text`'s header when it has an address, else those of `body`'s when that
-/// has one, else `text`'s.
-fn mailboxes_preferring_addresses(
-    regexes: &[Pattern],
-    text: &str,
-    body: &str,
-) -> Vec<MailboxResult> {
-    let text_mailboxes = parse_mailbox(regexes, text);
-    let body_mailboxes = parse_mailbox(regexes, body);
-    match text_mailboxes.first() {
-        None => body_mailboxes,
-        Some(first) if first.address.is_empty() => {
-            if body_mailboxes
-                .first()
-                .is_some_and(|mailbox| !mailbox.address.is_empty())
-            {
-                body_mailboxes
-            } else {
-                text_mailboxes
-            }
-        }
-        Some(_) => text_mailboxes,
+/// The sender of the forwarded message, whom an Outlook 2019 `separator` can name.
+pub fn parse_original_from(text: &str, separator: &str) -> MailboxResult {
+    if let Some((from, _)) = sender_and_date(separator) {
+        return from;
     }
-}
-
-/// The sender of the forwarded message.
-pub fn parse_original_from(text: &str, body: &str) -> MailboxResult {
-    let authors = mailboxes_preferring_addresses(&regexs::ORIGINAL_FROM, text, body);
-    if let Some(author) = authors.into_iter().next() {
+    if let Some(author) = parse_mailbox(&regexs::ORIGINAL_FROM, text)
+        .into_iter()
+        .next()
+    {
         if !author.address.is_empty() {
             return author;
         }
         if !author.name.is_empty() {
-            // Some clients (e.g. Gmail) wrap a long "From:" line right after the "<", leaving
-            // the address on the next line. Rejoin such lines and retry before settling for a
-            // name without an address.
-            for candidate in [text, body] {
-                let joined = regexs::WRAPPED_ADDRESS_BRACKET.replace_all(candidate, "${1}");
-                if joined == candidate {
-                    continue;
-                }
-                let retry = parse_mailbox(&regexs::ORIGINAL_FROM, &joined);
-                if let Some(first) = retry
-                    .into_iter()
-                    .next()
-                    .filter(|first| !first.address.is_empty())
-                {
-                    return first;
-                }
-            }
-            let name = author.name.trim_end_matches(['<', '[', ' ']);
-            return MailboxResult::new(py_strip(name), "");
+            // Some clients (Gmail) wrap a long "From:" line right after the "<", leaving the
+            // address on the next line: such lines are joined and read again.
+            let joined = regexs::WRAPPED_ADDRESS_BRACKET.replace_all(text, "$1");
+            return parse_mailbox(&regexs::ORIGINAL_FROM, &joined)
+                .into_iter()
+                .next()
+                .filter(|author| !author.address.is_empty())
+                .unwrap_or_else(|| {
+                    let name = author.name.trim_end_matches(['<', '[', ' ']);
+                    MailboxResult::new(py_strip(name), "")
+                });
         }
     }
-
-    if let Some(separator) = separator_with_information(body) {
-        return prepare_mailbox(separator.from_name, separator.from_address);
-    }
-
-    if let Some((groups, _)) = loop_regexes_match(&regexs::ORIGINAL_FROM_LAX, text)
-        && groups.len() > 1
-    {
-        return prepare_mailbox(groups[2], groups[3]);
-    }
-    MailboxResult::default()
+    loop_regexes_match(&regexs::ORIGINAL_FROM_LAX, text)
+        .map(|groups| prepare_mailbox(groups[2], groups[3]))
+        .unwrap_or_default()
 }
 
-/// The sender and date an Outlook 2019 separator line gives ('On …, "Name" <address> wrote:').
-#[derive(Default)]
-struct SeparatorInformation<'h> {
-    from_name: &'h str,
-    from_address: &'h str,
-    date: &'h str,
-}
-
-/// What the earliest separator line of `body` gives, when there is one. A separator line past
-/// the start of `body` gives nothing: the Python package reads its groups with `match()`.
-fn separator_with_information(body: &str) -> Option<SeparatorInformation<'_>> {
-    let (groups, pattern) = loop_regexes_match(&regexs::SEPARATOR_WITH_INFORMATION, body)?;
-    if groups.len() != 4 {
-        return None;
-    }
-    let Some(captures) = utils::find_named_matches(pattern, body) else {
-        return Some(SeparatorInformation::default());
-    };
-    let group = |name| captures.name(name).map_or("", |group| group.as_str());
-    Some(SeparatorInformation {
-        from_name: group("from_name"),
-        from_address: group("from_address"),
-        date: group("date"),
-    })
+/// The sender and the date an Outlook 2019 separator gives ('On …, "Name" <address> wrote:').
+fn sender_and_date(separator: &str) -> Option<(MailboxResult, String)> {
+    let captures = first_match(&*regexs::SEPARATOR_WITH_INFORMATION, separator)?;
+    let from = prepare_mailbox(&captures["from_name"], &captures["from_address"]);
+    Some((from, py_strip(&captures["date"]).to_owned()))
 }
 
 /// The recipients of the forwarded message.
-pub fn parse_original_to(text: &str, body: &str) -> Vec<MailboxResult> {
-    let recipients = mailboxes_preferring_addresses(&regexs::ORIGINAL_TO, text, body);
+pub fn parse_original_to(text: &str) -> Vec<MailboxResult> {
+    let recipients = parse_mailbox(&regexs::ORIGINAL_TO, text);
     if !recipients.is_empty() {
         return recipients;
     }
@@ -261,13 +242,8 @@ pub fn parse_original_to(text: &str, body: &str) -> Vec<MailboxResult> {
 }
 
 /// The carbon-copy recipients of the forwarded message.
-pub fn parse_original_cc(text: &str, body: &str) -> Vec<MailboxResult> {
+pub fn parse_original_cc(text: &str) -> Vec<MailboxResult> {
     let recipients = parse_mailbox(&regexs::ORIGINAL_CC, text);
-    let recipients = if recipients.is_empty() {
-        parse_mailbox(&regexs::ORIGINAL_CC, body)
-    } else {
-        recipients
-    };
     if !recipients.is_empty() {
         return recipients;
     }
@@ -280,29 +256,28 @@ pub fn parse_original_cc(text: &str, body: &str) -> Vec<MailboxResult> {
 pub fn parse_original_subject(text: &str) -> String {
     loop_regexes_match(&regexs::ORIGINAL_SUBJECT, text)
         .or_else(|| loop_regexes_match(&regexs::ORIGINAL_SUBJECT_LAX, text))
-        .map(|(groups, _)| py_strip(groups[1]).to_owned())
+        .map(|groups| py_strip(groups[1]).to_owned())
         .unwrap_or_default()
 }
 
-/// The date of the forwarded message, as written.
-pub fn parse_original_date(text: &str, body: &str) -> String {
-    let found = loop_regexes_match(&regexs::ORIGINAL_DATE, text)
-        .or_else(|| loop_regexes_match(&regexs::ORIGINAL_DATE, body));
-    if let Some((groups, _)) = found {
-        return py_strip(groups[1]).to_owned();
+/// The date of the forwarded message, as written: by an Outlook 2019 `separator`, or a header.
+pub fn parse_original_date(text: &str, separator: &str) -> String {
+    if let Some((_, date)) = sender_and_date(separator) {
+        return date;
     }
-    if let Some(separator) = separator_with_information(body) {
-        return py_strip(separator.date).to_owned();
+    let date = |groups: Vec<&str>| py_strip(groups[1]).to_owned();
+    if let Some(groups) = loop_regexes_match(&regexs::ORIGINAL_DATE, text) {
+        return date(groups);
     }
     let text = loop_regexes_replace(&regexs::ORIGINAL_SUBJECT_LAX, text);
     loop_regexes_match(&regexs::ORIGINAL_DATE_LAX, &text)
-        .map(|(groups, _)| py_strip(groups[1]).to_owned())
+        .map(date)
         .unwrap_or_default()
 }
 
 /// The mailboxes of the first header line `regexes` find in `text`.
 pub(crate) fn parse_mailbox(regexes: &[Pattern], text: &str) -> Vec<MailboxResult> {
-    let Some((groups, _)) = loop_regexes_match(regexes, text) else {
+    let Some(groups) = loop_regexes_match(regexes, text) else {
         return Vec::new();
     };
     let mut line = py_strip(groups[groups.len() - 1]).to_owned();
@@ -316,7 +291,7 @@ pub(crate) fn parse_mailbox(regexes: &[Pattern], text: &str) -> Vec<MailboxResul
     };
     let mut mailboxes = Vec::new();
     while !line.is_empty() {
-        let Some((found, _)) = loop_regexes_match(mailbox_regexes, &line) else {
+        let Some(found) = loop_regexes_match(mailbox_regexes, &line) else {
             mailboxes.push(prepare_mailbox("", &line));
             break;
         };
@@ -355,36 +330,28 @@ pub fn prepare_mailbox(name: &str, address: &str) -> MailboxResult {
 /// `subject` is optional. Passing it lets a forward with a "Fwd:" subject but no separator line
 /// be found by its "From:" line.
 pub fn get_forwarded_metadata(body: &str, subject: Option<&str>) -> ForwardMetadata {
-    let mut email = OriginalMetadata::default();
-    let mut forwarded = false;
-    let mut body_result = ParseBodyResult::default();
-    let mut parsed_subject = String::new();
+    let mut result = ForwardMetadata::default();
 
     // An empty subject counts as none, including one that preprocessing leaves empty.
     let subject = subject
-        .filter(|subject| !subject.is_empty())
-        .map(utils::preprocess_string);
-    if let Some(subject) = &subject {
-        parsed_subject = parse_subject(subject);
-        forwarded = !parsed_subject.is_empty();
-    }
+        .map(utils::preprocess_string)
+        .filter(|subject| !subject.is_empty());
+    let forwarded_subject = subject.as_deref().and_then(parse_subject);
+    result.forwarded = forwarded_subject.is_some();
 
-    if subject.as_deref().is_none_or(str::is_empty) || forwarded {
-        let body = utils::preprocess_string(body);
-        body_result = parse_body(&body, forwarded);
-        if !body_result.email.is_empty() {
-            forwarded = true;
-            email = parse_original_email(&body_result.email, &body_result.body);
+    if subject.is_none() || result.forwarded {
+        let body = parse_body(&utils::preprocess_string(body), result.forwarded);
+        result.message = body.message;
+        if !body.email.is_empty() {
+            result.forwarded = true;
+            result.email = parse_original_email(&body.email, &body.separator);
         }
     }
-    if !parsed_subject.is_empty() {
-        email.subject = parsed_subject;
+    // The subject the message was forwarded with, unless it only holds the prefix.
+    if let Some(subject) = forwarded_subject.filter(|subject| !subject.is_empty()) {
+        result.email.subject = subject;
     }
-    ForwardMetadata {
-        forwarded,
-        message: body_result.message,
-        email,
-    }
+    result
 }
 
 #[cfg(test)]
@@ -698,6 +665,7 @@ Original body.
     #[test]
     fn original_body_and_header_fallbacks() {
         assert_eq!(parse_original_body("Subject: Hello\nbody"), "body");
+        assert_eq!(parse_original_body("From: Jane\nSubject: Hello"), "");
         assert_eq!(parse_original_body("No headers\nbody"), "No headers\nbody");
         assert_eq!(
             parse_original_body("Reply-To: reply@example.com\n\nreply body"),
@@ -708,7 +676,7 @@ Original body.
             "Lax subject"
         );
         assert_eq!(parse_original_subject("No subject"), "");
-        assert_eq!(parse_original_date("No date", "Date: Today"), "Today");
+        assert_eq!(parse_original_date("Date: Today", ""), "Today");
         assert_eq!(
             parse_original_date("Subject: s\nSent: Yesterday", ""),
             "Yesterday"
@@ -725,57 +693,40 @@ Original body.
         let separator = r#"On Mon, 1 Jan 2024, "Jane Doe" <jane@example.com> wrote:"#;
 
         assert_eq!(
-            parse_original_from("Subject: x", "From: Jane Doe <jane@example.com>"),
+            parse_original_from("From: Bob <bob@example.com>", separator),
             mailbox("Jane Doe", "jane@example.com")
         );
         assert_eq!(
-            parse_original_from("From: Jane Doe", "From: Jane Doe <jane@example.com>"),
-            mailbox("Jane Doe", "jane@example.com")
+            parse_original_date("Date: Friday", separator),
+            "Mon, 1 Jan 2024"
         );
-        assert_eq!(
-            parse_original_from("No from here", separator),
-            mailbox("Jane Doe", "jane@example.com")
-        );
-        assert_eq!(parse_original_date("No date", separator), "Mon, 1 Jan 2024");
-        // A separator line that is not at the start of the body gives no name or date.
-        let later = format!("intro\n{separator}");
-        assert_eq!(
-            parse_original_from("No from here", &later),
-            MailboxResult::default()
-        );
-        assert_eq!(parse_original_date("No date", &later), "");
         assert_eq!(
             parse_original_from("prefix From: Jane Doe <jane@example.com>", ""),
             mailbox("Jane Doe", "jane@example.com")
         );
         assert_eq!(
-            parse_original_from("No from", "No from"),
+            parse_original_from("No from", GMAIL_SEPARATOR),
             MailboxResult::default()
         );
+        assert!(parse_original_to("Subject: x").is_empty());
         assert_eq!(
-            parse_original_to("Subject: x", "To: Bob <bob@example.com>"),
+            parse_original_to("Subject: s\nSent: d\nCc: c@example.com\nTo: Bob <bob@example.com>"),
             [mailbox("Bob", "bob@example.com")]
         );
         assert_eq!(
-            parse_original_to("To: Bob", "To: Bob <bob@example.com>"),
-            [mailbox("Bob", "bob@example.com")]
-        );
-        assert_eq!(
-            parse_original_to(
-                "Subject: s\nSent: d\nCc: c@example.com\nTo: Bob <bob@example.com>",
-                ""
-            ),
-            [mailbox("Bob", "bob@example.com")]
-        );
-        assert_eq!(
-            parse_original_cc("Subject: s\nSent: d\nCc: c@example.com", ""),
+            parse_original_cc("Subject: s\nSent: d\nCc: c@example.com"),
             [mailbox("", "c@example.com")]
         );
     }
 
     #[test]
     fn mailbox_and_subject_edges() {
-        assert_eq!(parse_subject("Plain subject"), "");
+        assert_eq!(parse_subject("Plain subject"), None);
+        assert_eq!(
+            parse_subject("Fwd: Plain subject").as_deref(),
+            Some("Plain subject")
+        );
+        assert_eq!(parse_subject("Fwd:").as_deref(), Some(""));
         assert!(parse_mailbox(&regexs::ORIGINAL_TO, "No recipient").is_empty());
         assert!(parse_mailbox(&regexs::ORIGINAL_TO, "To:   ").is_empty());
         assert_eq!(
@@ -792,6 +743,141 @@ Original body.
         );
         assert_eq!(parse_body("plain body", false), ParseBodyResult::default());
         assert!(!get_forwarded_metadata("plain body", Some("Plain subject")).forwarded);
+    }
+
+    const OUTLOOK_THREAD: &str = "Can you help?
+
+________________________________
+From: Jane Doe <jane@example.com>
+Sent: Tuesday, 2 January 2024 10:00
+To: Ed <ed@example.com>
+Subject: RE: Budget
+
+Two questions, please.
+
+Jane
+
+________________________________
+From: Ed <ed@example.com>
+Sent: Monday, 1 January 2024 09:00
+To: Jane Doe <jane@example.com>
+Cc: Ann <ann@example.com>
+Subject: Budget
+
+Our pitch.
+";
+
+    #[test]
+    fn a_forwarded_thread_is_the_message_forwarded_with_those_it_quotes() {
+        let result = get_forwarded_metadata(OUTLOOK_THREAD, Some("FW: Budget"));
+
+        assert_eq!(result.message, "Can you help?");
+        assert_eq!(result.email.from, mailbox("Jane Doe", "jane@example.com"));
+        assert_eq!(result.email.date, "Tuesday, 2 January 2024 10:00");
+        assert_eq!(result.email.to, [mailbox("Ed", "ed@example.com")]);
+        // The copied person is the quoted message's.
+        assert!(result.email.cc.is_empty());
+        assert_eq!(
+            result.email.body,
+            OUTLOOK_THREAD
+                .split_once("RE: Budget")
+                .expect("a subject")
+                .1
+                .trim()
+        );
+    }
+
+    #[test]
+    fn a_thread_of_from_lines_is_its_first_message() {
+        // Outlook on a computer starts each message with its headers alone.
+        let body = OUTLOOK_THREAD.replace(&"_".repeat(32), "");
+        let result = get_forwarded_metadata(&body, Some("FW: Budget"));
+
+        assert_eq!(result.message, "Can you help?");
+        assert_eq!(result.email.from, mailbox("Jane Doe", "jane@example.com"));
+        assert!(result.email.cc.is_empty());
+        assert!(result.email.body.starts_with("Two questions, please."));
+        assert!(result.email.body.ends_with("Our pitch."));
+    }
+
+    #[test]
+    fn a_line_of_underscores_above_no_message_is_text() {
+        let line = "_".repeat(32);
+        let notice = format!("{line}\nThis email is confidential.");
+        let forward = format!(
+            "FYI\n\n{notice}\n\n{line}\nFrom: Jane <jane@example.com>\nTo: ed@example.com\n\
+             Subject: Hello\n\nHi Ed,\n\n{notice}"
+        );
+        let result = get_forwarded_metadata(&forward, Some("FW: Hello"));
+
+        assert_eq!(result.message, format!("FYI\n\n{notice}"));
+        assert_eq!(result.email.from, mailbox("Jane", "jane@example.com"));
+        assert_eq!(result.email.body, format!("Hi Ed,\n\n{notice}"));
+        assert!(!get_forwarded_metadata(&format!("Hi,\n\n{notice}"), None).forwarded);
+    }
+
+    #[test]
+    fn a_separator_below_a_note_names_the_sender() {
+        let body = "FYI
+
+On Mon, 1 Jan 2024, \"Jane Doe\" <jane@example.com> wrote:
+
+    Hi Ed,
+
+    From: Bob <bob@example.com>
+    Sent: Sunday
+    To: Jane Doe <jane@example.com>
+    Subject: Budget
+
+    Figures.
+";
+        let result = get_forwarded_metadata(body, Some("Fwd: Budget"));
+
+        assert_eq!(result.message, "FYI");
+        assert_eq!(result.email.from, mailbox("Jane Doe", "jane@example.com"));
+        assert_eq!(result.email.date, "Mon, 1 Jan 2024");
+        assert!(result.email.to.is_empty());
+        assert!(result.email.body.starts_with("Hi Ed,\n\nFrom: Bob"));
+        assert!(result.email.body.ends_with("Figures."));
+    }
+
+    #[test]
+    fn a_body_goes_on_past_a_line_that_reads_as_a_header() {
+        let body = format!(
+            "{GMAIL_SEPARATOR}\nFrom: jane@example.com\nDate: Monday\nSubject: Interview\n\
+             To: ed@example.com\n\nHi,\nTo: the editor\n\nSubject: budget\nMore."
+        );
+
+        assert_eq!(
+            get_forwarded_metadata(&body, None).email.body,
+            "Hi,\nTo: the editor\n\nSubject: budget\nMore."
+        );
+    }
+
+    #[test]
+    fn a_subject_of_the_prefix_alone_is_a_forward() {
+        for subject in ["Fwd:", "FW: "] {
+            let result = get_forwarded_metadata(GMAIL_FORWARD, Some(subject));
+
+            assert!(result.forwarded);
+            assert_eq!(result.email.subject, "Original subject");
+            assert_eq!(result.email.from, mailbox("Jane Doe", "jane@example.com"));
+        }
+        let result = get_forwarded_metadata("See attached", Some("Fwd:"));
+        assert!(result.forwarded);
+        assert_eq!(result.email, OriginalMetadata::default());
+    }
+
+    #[test]
+    fn many_separator_lines_parse_quickly() {
+        let limit = Duration::from_secs(1);
+        let line = "_".repeat(32);
+        for body in [
+            format!("{line}\nnotice\n").repeat(5_000),
+            format!("{line}\nFrom: a@example.com\n").repeat(5_000),
+        ] {
+            assert!(elapsed(|| drop(get_forwarded_metadata(&body, Some("Fwd: x")))) < limit);
+        }
     }
 
     #[test]

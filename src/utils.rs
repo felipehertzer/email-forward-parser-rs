@@ -1,4 +1,4 @@
-//! Text clean-up before parsing, and the split the parser reads headers with.
+//! Text clean-up before parsing.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 use crate::charset;
-use crate::regexs::{Pattern, is_py_space};
+use crate::regexs::is_py_space;
 use crate::tables::NON_GRAPHIC;
 
 /// A run of RFC 2047 encoded words ("=?utf-8?q?caf=C3=A9?="), where adjacent words may be
@@ -62,7 +62,6 @@ pub fn remove_non_graphic(s: &str) -> Cow<'_, str> {
 /// unknown charset, broken base64) is kept as written.
 pub fn preprocess_string(s: &str) -> String {
     let s = remove_non_graphic(s);
-    // U+FEFF is non-graphic, so the Python package's replace() of it has nothing left to do.
     ENCODED_WORDS
         .replace_all(&s, |captures: &Captures<'_>| {
             let words = &captures[0];
@@ -267,56 +266,9 @@ pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// The named groups of a match at the start of `s` (Python's `pattern.match(s).groupdict()`).
-pub(crate) fn find_named_matches<'h>(pattern: &Pattern, s: &'h str) -> Option<Captures<'h>> {
-    // The leftmost match starts at 0 whenever one can, and is then the one match() finds.
-    pattern
-        .regex
-        .captures(s)
-        .filter(|captures| captures.get(0).is_some_and(|whole| whole.start() == 0))
-}
-
-/// Split `s` around each match of `pattern`, keeping the match and its groups as pieces.
-///
-/// For each match, the text before it, the whole match, then each group whose span differs
-/// from the one before it. A match at the start leaves an empty first piece; the text after
-/// the last match is the last piece.
-pub(crate) fn split_with_regexp<'h>(pattern: &Pattern, s: &'h str) -> Vec<&'h str> {
-    let mut result = Vec::new();
-    let mut previous_end = 0;
-    for (index, captures) in pattern.captures_iter(s).enumerate() {
-        let whole = captures.get(0).expect("group 0 always participates");
-        if index == 0 && whole.start() == 0 {
-            result.push("");
-        }
-        let mut previous_span = None;
-        // Every group of the patterns this splits with takes part in each match.
-        for group in captures.iter().flatten() {
-            let span = Some(group.range());
-            if span == previous_span {
-                continue;
-            }
-            previous_span = span;
-            if previous_end < group.start() {
-                result.push(&s[previous_end..group.start()]);
-            }
-            result.push(group.as_str());
-            previous_end = group.end();
-        }
-    }
-    if result.is_empty() {
-        return vec![s];
-    }
-    if previous_end < s.len() {
-        result.push(&s[previous_end..]);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regexs::Pattern;
 
     #[test]
     fn preprocess_removes_control_characters_but_preserves_line_breaks() {
@@ -408,23 +360,5 @@ mod tests {
         assert_eq!(remove_non_graphic(&mixed), kept);
         assert_eq!(remove_non_graphic(dropped), "");
         assert!(is_graphic('\n'));
-    }
-
-    #[test]
-    fn split_helpers_cover_empty_and_duplicate_spans() {
-        let named = Pattern::from_python(r"(?P<name>Jane)");
-        let missing = Pattern::from_python(r"(?P<name>Missing)");
-        let repeated = Pattern::from_python(r"^(a)");
-
-        assert_eq!(
-            &find_named_matches(&named, "Jane").expect("match")["name"],
-            "Jane"
-        );
-        assert!(find_named_matches(&missing, "Jane").is_none());
-        assert_eq!(
-            split_with_regexp(&Pattern::from_python("z"), "abc"),
-            ["abc"]
-        );
-        assert_eq!(split_with_regexp(&repeated, "abc"), ["", "a", "bc"]);
     }
 }

@@ -17,6 +17,8 @@ gives the same results for the same input (see [Parity with Python](#parity-with
 - Parses forwarded bodies from Gmail, Apple Mail, Outlook/Office 365, Thunderbird,
   Yahoo Mail, HubSpot, Missive, IONOS, and several localized clients.
 - Extracts the original `From`, `To`, `Cc`, `Subject`, `Date` and body.
+- Reads a forwarded thread as the message that was forwarded: the headers are its own, and
+  the messages it quotes stay in its body.
 - Reads whole `.eml` messages: quoted-printable and base64 text, RFC 2047 encoded
   words, the charsets CPython knows, and attached `message/rfc822` or `.eml` parts.
 - Rebuilds an `.eml` of the original message when a forwarded one is found.
@@ -81,7 +83,8 @@ if metadata.forwarded {
 ### `get_forwarded_metadata(body: &str, subject: Option<&str>) -> ForwardMetadata`
 
 Parses a forwarded body. The subject is optional: passing it finds forwards that have
-a forwarded subject prefix but no separator line in the body.
+a forwarded subject prefix but no separator line in the body. A subject that is only the
+prefix (`Fwd:`) counts too, and the quoted subject is used.
 
 ### `ForwardMetadata`
 
@@ -147,8 +150,8 @@ the Python package's lower-level functions (`parse_subject`, `parse_body`,
 
 ## Parity with Python
 
-The port follows the Python package line by line, and CPython's behaviour where the
-package leans on it: `\s` and `str.strip()` whitespace, case folding, `splitlines()`,
+The port gives the Python package's results, and follows CPython where the package leans
+on it: `\s` and `str.strip()` whitespace, case folding, `splitlines()`,
 `email.header.decode_header`, base64 and quoted-printable decoding, codec names and
 aliases, and the single-byte, UTF-7, ISO-2022-JP and JIS tables. The tables in
 `src/tables.rs` are generated from CPython 3.15 by `tools/generate_tables.py`.
@@ -156,12 +159,12 @@ aliases, and the single-byte, UTF-7, ISO-2022-JP and JIS tables. The tables in
 `tools/compare_with_python.py` runs both on the same inputs: the
 [crisp-oss/email-forward-parser](https://github.com/crisp-oss/email-forward-parser)
 fixtures, mutations of them, random header soup, encoded words in many charsets, and
-`.eml` messages of many shapes. Against `email-forward-parser` 0.2.4:
+`.eml` messages of many shapes. Against `email-forward-parser` 0.3.0:
 
-- The parser gives the same result on every input (about 145,000 bodies and encoded
-  words over three seeds), except malformed EUC-JP, Shift_JIS and Big5 bytes:
-  `encoding_rs` resyncs after a bad byte where CPython's codecs don't.
-- The client differs on about 0.6% of messages (24 of a run's 4,064), all malformed:
+- The parser gives the same result on every input (a run's 29,720 bodies and encoded words),
+  except malformed EUC-JP, Shift_JIS and Big5 bytes: `encoding_rs` resyncs after a bad byte
+  where CPython's codecs don't.
+- The client differs on about 0.5% of messages (21 of the run's 4,371), all malformed:
   text after an address in an address header, truncated addresses, duplicate
   `Content-Type` headers and broken boundaries. `mail-parser` and Python's `email`
   package read those differently.
@@ -189,7 +192,7 @@ Compare with the Python package (needs [uv](https://docs.astral.sh/uv/) and a cl
 crisp-oss/email-forward-parser for its fixtures):
 
 ```bash
-uv run --python 3.15 --with 'email-forward-parser>=0.2.4' python -I tools/compare_with_python.py --fixtures ../email-forward-parser/test/fixtures
+uv run --python 3.15 --with 'email-forward-parser>=0.3.0' python -I tools/compare_with_python.py --fixtures ../email-forward-parser/test/fixtures
 ```
 
 Write the tables again after a CPython update (`--check` only compares):
